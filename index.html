@@ -61,42 +61,93 @@
 
   let reader = null, controles = null, ultimo = '', ultimoTiempo = 0;
 
-  function formatos() {
-    const h = new Map();
-    h.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.CODE_128]);
-    h.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    return h;
+  // Hora local en formato AAAA-MM-DD HH:MM:SS
+  function fechaLocal() {
+    const d = new Date();
+    const p = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function formatoDe(valor) {
+    // Valor de ZXing (BarcodeFormat) o de BarcodeDetector ('ean_13' / 'code_128')
+    const esEan = valor === 'ean_13' ||
+      (typeof ZXing !== 'undefined' && valor === ZXing.BarcodeFormat.EAN_13);
+    return esEan ? 'EAN-13' : 'Code 128';
+  }
+
+  function mostrarLectura(texto, formato) {
+    const ahora = Date.now();
+    if (texto === ultimo && ahora - ultimoTiempo < 2000) return;
+    ultimo = texto; ultimoTiempo = ahora;
+    $('codigo').value = texto;
+    $('formato').value = formato;
+    estado('Código leído: ' + texto, 'ok');
+    if (navigator.vibrate) navigator.vibrate(120);
+  }
+
+  let stream = null, detector = null, escaneando = false;
+
+  // Lector nativo (Chrome en Android): muy rápido, usa el hardware del teléfono
+  async function bucleNativo() {
+    const v = $('video');
+    while (escaneando) {
+      try {
+        if (v.readyState >= 2) {
+          const codigos = await detector.detect(v);
+          if (codigos.length) mostrarLectura(codigos[0].rawValue, formatoDe(codigos[0].format));
+        }
+      } catch (e) { /* frame no válido, seguir */ }
+      await new Promise(r => setTimeout(r, 60));
+    }
   }
 
   async function iniciarCamara() {
-    if (typeof ZXing === 'undefined') { estado('No se pudo cargar el lector. Revisa tu conexión.', 'err'); return; }
+    apagarCamara();
+    const nativo = 'BarcodeDetector' in window;
+    if (!nativo && typeof ZXing === 'undefined') {
+      estado('No se pudo cargar el lector de respaldo. Revisa tu conexión.', 'err');
+      return;
+    }
+    const constraints = {
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    };
     try {
-      reader = new ZXing.BrowserMultiFormatReader(formatos());
-      controles = await reader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' } }, audio: false },
-        $('video'),
-        (resultado) => {
+      if (nativo) {
+        detector = new BarcodeDetector({ formats: ['ean_13', 'code_128'] });
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        $('video').srcObject = stream;
+        await $('video').play();
+        escaneando = true;
+        estado('Cámara activa. Apunta al código de barras.');
+        bucleNativo();
+      } else {
+        // Respaldo para iPhone y otros navegadores: ZXing sin TRY_HARDER (más rápido)
+        const h = new Map();
+        h.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.CODE_128]);
+        reader = new ZXing.BrowserMultiFormatReader(h, 150);
+        controles = await reader.decodeFromConstraints(constraints, $('video'), (resultado) => {
           if (!resultado) return;
-          const ahora = Date.now();
-          const texto = resultado.getText();
-          if (texto === ultimo && ahora - ultimoTiempo < 2000) return;
-          ultimo = texto; ultimoTiempo = ahora;
-          $('codigo').value = texto;
-          $('formato').value = resultado.getBarcodeFormat() === ZXing.BarcodeFormat.EAN_13 ? 'EAN-13' : 'Code 128';
-          estado('Código leído: ' + texto, 'ok');
-          if (navigator.vibrate) navigator.vibrate(120);
-        }
-      );
-      estado('Cámara activa. Apunta al código de barras.');
+          mostrarLectura(resultado.getText(), formatoDe(resultado.getBarcodeFormat()));
+        });
+        estado('Cámara activa. Apunta al código de barras.');
+      }
     } catch (e) {
       estado('No se pudo abrir la cámara (' + e.message + '). Puedes escribir el código a mano.', 'err');
     }
   }
 
-  function detenerCamara() {
+  function apagarCamara() {
+    escaneando = false;
     if (controles) { controles.stop(); controles = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     const v = $('video');
     if (v.srcObject) { v.srcObject.getTracks().forEach(t => t.stop()); v.srcObject = null; }
+  }
+
+  function detenerCamara() {
+    apagarCamara();
     estado('Cámara detenida.');
   }
 
@@ -110,7 +161,7 @@
     const datos = {
       token: TOKEN,
       hoja: HOJA,
-      fecha: new Date().toISOString(),
+      fecha: fechaLocal(),
       tipo: $('tipo').value,
       codigo: codigo,
       formato: $('formato').value || 'manual',
